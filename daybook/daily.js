@@ -2,7 +2,7 @@ import {adjacent,date,requireThat} from '../receipts/contract.js';
 import {active,coverage} from '../receipts/registry.js';
 import {campaignDay,campaignLedger} from './attribution.js';
 import {tradeLedger,tradingDay} from './trade.js';
-import {compareVisits,rate,visitsOf} from './visitors.js';
+import {rate,visitsOf} from './visitors.js';
 
 function closed(cells) {
   return cells.every(item => item.closed);
@@ -18,8 +18,12 @@ function contributingRows(registry,store) {
   return active(registry,store).map(item => item.event);
 }
 
-function incomplete(cells) {
-  return cells.filter(cell => !cell.closed).map(({day,source}) => ({day,source}));
+function sealedSource(registry) {
+  return (store,source,day) => registry.partitions[[store,source,day].join('/')]?.closed ?? false;
+}
+
+function marketRows(registry) {
+  return active(registry).map(item => item.event);
 }
 
 function alerts(traffic,trade,comparison) {
@@ -39,6 +43,26 @@ function alerts(traffic,trade,comparison) {
   return notices;
 }
 
+function linksOf(campaigns) {
+  return campaigns.flatMap(item => item.links ?? []);
+}
+
+function campaignView(definition,registry,storeId,day,ownRows) {
+  const rows = marketRows(registry);
+  const sealed = sealedSource(registry);
+  const ledger = tradeLedger(ownRows);
+  const perStore = new Map();
+  const views = campaignLedger(definition,rows,ledger,{
+    sealed,ledgers:new Proxy(perStore,{
+      get(target,key) {
+        if (!target.has(key)) target.set(key,tradeLedger(rows.filter(row => row.store===key)));
+        return target.get(key);
+      },
+    }),
+  });
+  return campaignDay(definition,views,storeId,day);
+}
+
 export function storeView(definition,registry,storeId,day) {
   date(day);
   const store = definition.stores.get(storeId);
@@ -47,7 +71,7 @@ export function storeView(definition,registry,storeId,day) {
   const trade = tradeLedger(rows);
   const trades = tradingDay(trade,day);
   const visits = visitsOf(day,store,rows);
-  const latest = campaignDay(definition,campaignLedger(definition,rows,trade),day);
+  const latest = campaignView(definition,registry,storeId,day,rows);
   const core = coverage(registry,storeId,[day],['pos','traffic']);
   const marketingDay = coverage(registry,storeId,[day],['marketing']);
   const originalDays = [...new Set([...trade.refunds.values()].filter(row => row.day===day)
@@ -58,12 +82,21 @@ export function storeView(definition,registry,storeId,day) {
   const used = new Map([...core,...marketingDay,...previous,...linked].map(cell => [cell.day+'/'+cell.source,cell]));
   const missing = [...incomplete([...core,...marketingDay,...linked])];
   const issues = [...visits.issues,...trades.unsettled];
+  const cross = [];
   for (const item of latest) {
     const cells = coverage(registry,storeId,dateSpan(day,item.through),['pos','marketing']);
     for (const cell of cells) used.set(cell.day+'/'+cell.source,cell);
-    item.state = closed(cells) && !item.issues.length ? 'closed' : 'provisional';
-    missing.push(...incomplete(cells));
+    const pending = [];
+    for (const link of item.links ?? []) {
+      if (!link.cross || link.store===storeId) continue;
+      const dayCells = coverage(registry,link.store,[link.day],['pos']);
+      for (const cell of dayCells) used.set(link.store+'/'+cell.day+'/'+cell.source,cell);
+      for (const cell of incomplete(dayCells)) pending.push({store:link.store,...cell});
+      cross.push({...link,campaign:item.campaign,from:storeId,state:closed(dayCells) ? 'closed':'provisional'});
+    }
+    missing.push(...incomplete(cells),...pending);
     issues.push(...item.issues);
+    item.state = closed(cells) && !item.issues.length && !pending.length ? 'closed' : 'provisional';
   }
   const readyTraffic = core.some(cell => cell.source==='traffic' && cell.closed) && !visits.issues.length;
   const readyTrade = core.some(cell => cell.source==='pos' && cell.closed) && !trades.unsettled.length && closed(linked);
@@ -78,51 +111,16 @@ export function storeView(definition,registry,storeId,day) {
     observed:{footfall:visits,trade:trades},
     ratios:{ticketsPerVisit:readyTraffic && readyTrade ? rate(trades.receipts,visits.entries) : null},
     comparison:compare,alerts:alerts(readyTraffic ? visits : null,readyTrade ? trades : null,compare),
-    reasons, inputs:[...used.values()].sort((a,b) => a.day.localeCompare(b.day) || a.source.localeCompare(b.source)),
+    reasons, cross,
+    inputs:[...used.values()].sort((a,b) => a.store.localeCompare(b.store) ||
+      a.day.localeCompare(b.day) || a.source.localeCompare(b.source)),
   };
 }
 
-function regionalCampaigns(reports) {
-  const byId = new Map();
-  for (const report of reports) {
-    for (const item of report.campaigns) {
-      const aggregate = byId.get(item.campaign) ?? {
-        campaign:item.campaign,through:item.through,delivered:0,opened:0,claimed:0,redeemed:0,sales:0,
-        closedStores:0,
-      };
-      for (const k of ['delivered','opened','claimed','redeemed','sales']) aggregate[k]+=item[k];
-      aggregate.closedStores+=Number(item.state==='closed');
-      byId.set(item.campaign,aggregate);
-    }
-  }
-  return [...byId.values()].map(total => ({
-    ...total, openRate:rate(total.opened,total.delivered),
-    redemptionRate:rate(total.redeemed,total.claimed),
-    state:total.closedStores===reports.length ? 'closed':'provisional',
-  }));
-}
-
-function combine(reports,kind,fields) {
-  if (reports.some(report => !report[kind])) return null;
-  return Object.fromEntries(fields.map(field => [field,reports.reduce((sum,report) => sum+report[kind][field],0)]));
-}
-
-export function regionView(definition, registry, region, day) {
-  const stores = [...definition.stores.values()].filter(store => store.region===region);
-  requireThat(stores.length>0,'UNKNOWN_REGION','未登记的片区');
-  const reports = stores.map(store => storeView(definition,registry,store.id,day))
-    .sort((a,b) => a.store.localeCompare(b.store));
-  const footfall = combine(reports,'footfall',['passers','entries','buckets']);
-  const trade = combine(reports,'trade',['gross','refunds','net','receipts','refundReceipts']);
-  const campaigns = regionalCampaigns(reports);
-  const ready = reports.filter(report => report.status==='closed').length;
-  return {
-    region,day,status:ready===reports.length ? 'closed':'provisional',
-    footfall:footfall ? {...footfall,entryRate:rate(footfall.entries,footfall.passers)} : null,
-    trade,campaigns,
-    ratios:{ticketsPerVisit:footfall && trade ? rate(trade.receipts,footfall.entries) : null},
-    readyStores:ready,totalStores:reports.length,
-    stores:reports.map(report => ({store:report.store,status:report.status,alertCount:report.alerts.length,
-      reasons:report.reasons, inputs:report.inputs})),
-  };
+export function partnerSales(report,storeId) {
+  const rows = report.cross.filter(link => link.store===storeId && link.confirmed)
+    .map(link => ({campaign:link.campaign,from:link.from,day:link.day,sale:link.sale,
+      cross:true,state:link.state}));
+  return rows.sort((a,b) => a.day.localeCompare(b.day) || a.campaign.localeCompare(b.campaign) ||
+    a.sale.localeCompare(b.sale));
 }

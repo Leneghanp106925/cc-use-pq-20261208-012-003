@@ -28,7 +28,8 @@ function pos(input,base) {
 }
 
 function marketing(input,definition,base) {
-  keys(input,[...common,'campaign','contact',...(base.type==='redeemed'?['sale']:[])],'活动');
+  const redeemFields = base.type==='redeemed' ? ['sale','store'] : [];
+  keys(input,[...common,'campaign','contact',...redeemFields],'活动');
   requireThat(stages.includes(base.type),'INPUT','未知活动阶段');
   const campaign = label(input.campaign,'活动');
   const spec = definition.campaigns.get(campaign);
@@ -37,7 +38,16 @@ function marketing(input,definition,base) {
     requireThat(base.day>=spec.first && base.day<=spec.last,'INPUT','送达超出活动日');
   }
   const contact = label(input.contact,'合成触达编号');
-  return {...base,campaign,contact,...(base.type === 'redeemed' ? {sale:label(input.sale,'核销小票')} : {})};
+  const extra = base.type === 'redeemed' ? {sale:label(input.sale,'核销小票')} : {};
+  if (base.type === 'redeemed' && input.store!==undefined) {
+    requireThat(spec.crossStore,'INPUT','该活动不允许跨店核销');
+    const purchase = definition.stores.get(label(input.store,'成交门店'));
+    requireThat(purchase,'INPUT','成交门店未登记');
+    requireThat(purchase.region === definition.stores.get(base.store).region,
+      'INPUT','成交门店不在同一片区');
+    extra.purchaseStore = purchase.id;
+  }
+  return {...base,campaign,contact,...extra};
 }
 
 function decodeEvent(definition,store,source,day,input,ordinal) {

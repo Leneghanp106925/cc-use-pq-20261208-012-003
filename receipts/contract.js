@@ -89,12 +89,15 @@ export function loadDefinition(spec) {
       cutover:number(item.cutover,0,600,'日界偏移'),zones});
   }
   for (const item of spec.campaigns) {
-    keys(item,['id','first','last','redeemHours'],'活动');
+    keys(item,['id','first','last','redeemHours','crossStore'],'活动');
     const id = label(item.id,'活动');
     const first = date(item.first);
     const last = date(item.last);
+    requireThat(item.crossStore===undefined || typeof item.crossStore==='boolean',
+      'INPUT','跨店归因开关必须为布尔值');
     requireThat(!campaigns.has(id) && first<=last,'INPUT','活动范围无效');
-    campaigns.set(id,{id,first,last,redeemHours:number(item.redeemHours,1,168,'核销时限')});
+    campaigns.set(id,{id,first,last,crossStore:item.crossStore===true,
+      redeemHours:number(item.redeemHours,1,168,'核销时限')});
   }
   const normalized = {
     stores:[...stores.values()].sort((a,b) => a.id.localeCompare(b.id)),
